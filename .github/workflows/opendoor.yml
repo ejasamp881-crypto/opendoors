@@ -1,0 +1,135 @@
+name: Build OpenDoor
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ambil SDK AML
+        run: |
+          git clone https://github.com/RusJJ/AndroidModLoader aml
+          git -C aml checkout 69451dcf99c00b25a666e40cebf990551bb6d145
+
+      - name: Tulis kode plugin
+        run: |
+          cat > aml/plugin.cpp <<'CPP'
+          #include <mod/amlmod.h>
+          #include <mod/logger.h>
+          #include <math.h>
+          #include <time.h>
+          #include <stdint.h>
+
+          MYMOD(net.sgs.opendoor, SGS Keluar Tanpa Tutup Pintu, 1.1, SugusHytam)
+
+          struct V2 { float x, y; };
+          static void* (*FindPlayerPed)(int) = NULL;
+          static bool (*TutupOrig)(void*, void*) = NULL;
+          static int (*VehRef)(void*) = NULL;
+          static void* (*VehDariRef)(int) = NULL;
+          static void (*OpenDoor)(void*, void*, int, int, float, bool) = NULL;
+          static int (*IsTouchDown)(int) = NULL;
+          static V2 (*GetTouchPos)(int) = NULL;
+          static uintptr_t widgetGot = 0;
+
+          // Pintu yang dibiarkan terbuka, menunggu layar diketuk
+          struct Pintu { int mobil; int bagian; bool ada; };
+          static Pintu pintu[8];
+
+          static uint32_t Ms()
+          {
+              timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+              return t.tv_sec * 1000u + t.tv_nsec / 1000000u;
+          }
+
+          static bool Tutup(void* task, void* ped)
+          {
+              if(ped != FindPlayerPed(-1)) return TutupOrig(task, ped);
+              void* mobil = *(void**)((char*)task + 0x10);
+              int bagian = *(int*)((char*)task + 0x14); // 8..11 = nomor pintu
+              if(mobil && bagian >= 8 && bagian <= 11)
+              {
+                  Pintu& p = pintu[bagian - 8];
+                  p.mobil = VehRef(mobil); p.bagian = bagian; p.ada = true;
+              }
+              return true;
+          }
+
+          static void TutupSemua()
+          {
+              static const int DOOR[4] = {3, 5, 2, 4}; // kanan depan, kanan belakang, kiri depan, kiri belakang
+              for(Pintu& p : pintu)
+              {
+                  if(!p.ada) continue;
+                  p.ada = false;
+                  void* mobil = VehDariRef(p.mobil); // NULL kalau mobilnya sudah hilang
+                  if(mobil) OpenDoor(mobil, NULL, p.bagian, DOOR[p.bagian - 8], 0.0f, true);
+              }
+          }
+
+          // Ketukan = sentuh sebentar tanpa digeser, bukan di tombol game
+          static bool DiTombol(int id)
+          {
+              void** w = *(void***)widgetGot;
+              if(!w) return false;
+              for(int i = 0; i < 190; ++i)
+                  if(i != 175 && w[i] && *(int*)((char*)w[i] + 0x78) == id) return true;
+              return false;
+          }
+
+          static void CekKetukan()
+          {
+              static bool turun[10], batal[10]; static V2 awal[10], akhir[10]; static uint32_t mulai[10];
+              for(int id = 0; id < 10; ++id)
+              {
+                  if(IsTouchDown(id))
+                  {
+                      V2 p = GetTouchPos(id);
+                      if(!turun[id]) { turun[id] = true; batal[id] = false; awal[id] = p; mulai[id] = Ms(); }
+                      akhir[id] = p;
+                      if(DiTombol(id)) batal[id] = true;
+                  }
+                  else if(turun[id])
+                  {
+                      turun[id] = false;
+                      bool diam = fabsf(akhir[id].x - awal[id].x) < 30.0f && fabsf(akhir[id].y - awal[id].y) < 30.0f;
+                      if(!batal[id] && diam && Ms() - mulai[id] < 300) TutupSemua();
+                  }
+              }
+          }
+
+          static void (*Render2dOrig)() = NULL;
+          static void Render2d() { Render2dOrig(); CekKetukan(); }
+
+          ON_MOD_LOAD()
+          {
+              logger->SetTag("SGSOpenDoor");
+              void* game = aml->GetLibHandle("libGTASA.so");
+              if(!game) return;
+              FindPlayerPed = (void* (*)(int))aml->GetSym(game, "_Z13FindPlayerPedi");
+              VehRef = (int (*)(void*))aml->GetSym(game, "_ZN6CPools13GetVehicleRefEP8CVehicle");
+              VehDariRef = (void* (*)(int))aml->GetSym(game, "_ZN6CPools10GetVehicleEi");
+              OpenDoor = (void (*)(void*, void*, int, int, float, bool))aml->GetSym(game, "_ZN11CAutomobile8OpenDoorEP4CPedi6eDoorsfb");
+              IsTouchDown = (int (*)(int))aml->GetSym(game, "_ZN15CTouchInterface11IsTouchDownEi");
+              GetTouchPos = (V2 (*)(int))aml->GetSym(game, "_ZN15CTouchInterface16GetTouchPositionEi");
+              widgetGot = aml->GetLib("libGTASA.so") + 0x67947C;
+              uintptr_t f = aml->GetSym(game, "_ZN34CTaskSimpleCarCloseDoorFromOutside10ProcessPedEP4CPed");
+              uintptr_t draw = aml->GetSym(game, "_Z13Render2dStuffv");
+              if(!FindPlayerPed || !VehRef || !VehDariRef || !OpenDoor || !IsTouchDown || !GetTouchPos || !f || !draw)
+              { logger->Error("Fungsi game tidak ketemu"); return; }
+              aml->Hook((void*)f, (void*)Tutup, (void**)&TutupOrig);
+              aml->Hook((void*)draw, (void*)Render2d, (void**)&Render2dOrig);
+              logger->Info("SGS OpenDoor aktif");
+          }
+          CPP
+
+      - name: Compile 32-bit
+        run: |
+          cd aml
+          CXX=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi21-clang++
+          $CXX -shared -fPIC -O2 -std=c++17 -mfloat-abi=softfp -static-libstdc++ -I. \
+            plugin.cpp mod/logger.cpp -llog -ldl -o libSGSOpenDoor.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SGSOpenDoor
+          path: aml/libSGSOpenDoor.so
